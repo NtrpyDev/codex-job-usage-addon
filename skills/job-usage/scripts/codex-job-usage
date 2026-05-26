@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Track Codex task usage by diffing ccusage snapshots."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+STATE_DIR = Path.home() / ".codex" / "job_usage"
+CURRENT_FILE = STATE_DIR / "current.json"
+HISTORY_FILE = STATE_DIR / "history.jsonl"
+
+TOKEN_FIELDS = (
+    "inputTokens",
+    "outputTokens",
+    "reasoningOutputTokens",
+    "cachedInputTokens",
+    "cacheCreationTokens",
+    "cacheReadTokens",
+    "totalTokens",
+)
+
+
+def local_tz():
+    tz_name = os.environ.get("CODEX_JOB_USAGE_TZ")
+    if tz_name:
+        try:
+            return ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            pass
+    return datetime.now().astimezone().tzinfo
+
+
+def now_local() -> datetime:
+    return datetime.now(local_tz())
+
+
+def usage_snapshot(since_date: str | None = None) -> dict:
+    if shutil.which("ccusage") is None:
+        raise RuntimeError("ccusage was not found on PATH")
+    if since_date is None:
+        since_date = now_local().strftime("%Y-%m-%d")
+    cmd = ["ccusage", "codex", "daily", "--since", since_date, "--json"]
+    result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "ccusage failed")
+    payload = json.loads(result.stdout)
+    totals = payload.get("totals") or {}
+    return {
+        "captured_at": now_local().isoformat(timespec="seconds"),
+        "since_date": since_date,
+        "totals": normalize_totals(totals),
+    }
+
+
+def normalize_totals(totals: dict) -> dict:
+    normalized = {}
+    for field in TOKEN_FIELDS:
+        normalized[field] = int(totals.get(field, 0) or 0)
+    normalized["costUSD"] = float(totals.get("costUSD", totals.get("totalCost", 0.0)) or 0.0)
+    return normalized
+
+
+def diff_totals(start: dict, end: dict) -> dict:
+    delta = {}
+    for field in TOKEN_FIELDS:
+        delta[field] = int(end.get(field, 0) or 0) - int(start.get(field, 0) or 0)
+    delta["costUSD"] = float(end.get("costUSD", 0.0) or 0.0) - float(start.get("costUSD", 0.0) or 0.0)
+    return delta
+
+
+def fmt_money(value: float) -> str:
+    return f"${value:.6f}"
+
+
+def print_summary(label: str, delta: dict, end_totals: dict) -> None:
+    cached_tokens = delta["cachedInputTokens"] + delta["cacheReadTokens"]
+    print(f"Job usage ({label}):")
+    print(f"  Delta tokens: {delta['totalTokens']:,}")
+    print(f"  Delta cost: {fmt_money(delta['costUSD'])}")
+    print(
+        "  Delta detail: "
+        f"input {delta['inputTokens']:,}, "
+        f"cached {cached_tokens:,}, "
+        f"output {delta['outputTokens']:,}, "
+        f"reasoning {delta['reasoningOutputTokens']:,}"
+    )
+    print(f"  Today total: {end_totals['totalTokens']:,} tokens, {fmt_money(end_totals['costUSD'])}")
+
+
+def start(args: argparse.Namespace) -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    snapshot = usage_snapshot()
+    record = {
+        "label": args.label,
+        "started_at": snapshot["captured_at"],
+        "snapshot": snapshot,
+    }
+    CURRENT_FILE.write_text(json.dumps(record, indent=2) + "\n")
+    print(f"Started job usage snapshot: {args.label}")
+    print(f"  Baseline: {snapshot['totals']['totalTokens']:,} tokens, {fmt_money(snapshot['totals']['costUSD'])}")
+    return 0
+
+
+def finish(args: argparse.Namespace) -> int:
+    if not CURRENT_FILE.exists():
+        print("No active job usage snapshot. Run `codex-job-usage start <label>` first.", file=sys.stderr)
+        return 2
+    if args.delay_seconds > 0:
+        time.sleep(args.delay_seconds)
+    start_record = json.loads(CURRENT_FILE.read_text())
+    label = args.label or start_record.get("label") or "job"
+    start_snapshot = start_record["snapshot"]
+    end_snapshot = usage_snapshot(start_snapshot.get("since_date"))
+    delta = diff_totals(start_snapshot["totals"], end_snapshot["totals"])
+    completed = {
+        "label": label,
+        "started_at": start_record.get("started_at"),
+        "finished_at": end_snapshot["captured_at"],
+        "start": start_snapshot,
+        "end": end_snapshot,
+        "delta": delta,
+    }
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with HISTORY_FILE.open("a") as fh:
+        fh.write(json.dumps(completed, separators=(",", ":")) + "\n")
+    CURRENT_FILE.unlink()
+    print_summary(label, delta, end_snapshot["totals"])
+    return 0
+
+
+def status(_: argparse.Namespace) -> int:
+    if not CURRENT_FILE.exists():
+        print("No active job usage snapshot.")
+        return 0
+    record = json.loads(CURRENT_FILE.read_text())
+    label = record.get("label") or "job"
+    start_snapshot = record["snapshot"]
+    end_snapshot = usage_snapshot(start_snapshot.get("since_date"))
+    delta = diff_totals(start_snapshot["totals"], end_snapshot["totals"])
+    print_summary(label, delta, end_snapshot["totals"])
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Report per-job Codex usage with ccusage.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    start_parser = subparsers.add_parser("start", help="Start a job usage snapshot")
+    start_parser.add_argument("label", nargs="?", default="job")
+    start_parser.set_defaults(func=start)
+
+    finish_parser = subparsers.add_parser("finish", help="Finish a job and print usage delta")
+    finish_parser.add_argument("label", nargs="?")
+    finish_parser.add_argument("--delay-seconds", type=float, default=1.0)
+    finish_parser.set_defaults(func=finish)
+
+    status_parser = subparsers.add_parser("status", help="Print current active job usage delta")
+    status_parser.set_defaults(func=status)
+
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"codex-job-usage: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
